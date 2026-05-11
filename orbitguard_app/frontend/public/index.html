@@ -1,0 +1,2077 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>OrbitGuard — Satellite Collision Avoidance</title>
+
+  <!-- CesiumJS -->
+  <script src="https://cesium.com/downloads/cesiumjs/releases/1.114/Build/Cesium/Cesium.js"></script>
+  <link href="https://cesium.com/downloads/cesiumjs/releases/1.114/Build/Cesium/Widgets/widgets.css" rel="stylesheet"/>
+
+  <!-- satellite.js for SGP4 in browser -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/satellite.js/4.0.0/satellite.min.js"></script>
+
+  <!-- Fonts -->
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Barlow:wght@300;400;500;600&display=swap" rel="stylesheet"/>
+
+  <style>
+    /* ── Reset & Variables ─────────────────────────────────────── */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:       #04080f;
+      --surface:  rgba(6, 15, 28, 0.88);
+      --border:   rgba(56, 189, 248, 0.15);
+      --accent:   #38bdf8;
+      --green:    #34d399;
+      --yellow:   #fbbf24;
+      --orange:   #f97316;
+      --red:      #f43f5e;
+      --muted:    #475569;
+      --text:     #bae6fd;
+      --text-dim: #64748b;
+      --mono:     'Space Mono', monospace;
+      --sans:     'Barlow', sans-serif;
+      --panel-w:  340px;
+    }
+
+    html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: var(--sans); }
+
+    /* ── Cesium globe ──────────────────────────────────────────── */
+    #cesium { position: fixed; inset: 0; }
+
+    /* ── Scanline overlay ──────────────────────────────────────── */
+    #scanlines {
+      position: fixed; inset: 0; pointer-events: none; z-index: 1;
+      background: repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.03) 2px, rgba(0,0,0,0.03) 4px);
+    }
+
+    /* ── Header ────────────────────────────────────────────────── */
+    #header {
+      position: fixed; top: 0; left: 0; right: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 24px;
+      height: 56px;
+      background: linear-gradient(to bottom, rgba(4,8,15,0.97) 0%, transparent 100%);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .logo {
+      display: flex; align-items: center; gap: 12px;
+      font-family: var(--mono); font-size: 1.1rem; letter-spacing: 0.08em;
+      color: var(--accent);
+    }
+
+    .logo-orbit {
+      width: 28px; height: 28px; position: relative;
+      border: 1.5px solid var(--accent); border-radius: 50%;
+      animation: spin 8s linear infinite;
+    }
+    .logo-orbit::after {
+      content: ''; position: absolute;
+      width: 6px; height: 6px; border-radius: 50%;
+      background: var(--green); top: -3px; left: 50%; transform: translateX(-50%);
+      box-shadow: 0 0 8px var(--green);
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .logo span { color: var(--green); }
+
+    .header-stats {
+      display: flex; gap: 32px; align-items: center;
+      font-family: var(--mono); font-size: 0.7rem; color: var(--muted);
+    }
+    .stat { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
+    .stat-val { color: var(--accent); font-size: 0.9rem; }
+    .stat-val.danger { color: var(--red); }
+
+    /* ── Status bar ─────────────────────────────────────────────── */
+    #statusbar {
+      position: fixed; top: 56px; left: 0; right: 0; z-index: 19;
+      height: 28px; display: flex; align-items: center; gap: 20px;
+      padding: 0 24px;
+      background: rgba(4,8,15,0.7);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono); font-size: 0.62rem; color: var(--muted);
+    }
+
+    .status-item { display: flex; align-items: center; gap: 6px; }
+    .status-dot {
+      width: 5px; height: 5px; border-radius: 50%;
+      animation: pulse 2s ease-in-out infinite;
+    }
+    .status-dot.online  { background: var(--green); box-shadow: 0 0 6px var(--green); }
+    .status-dot.offline { background: var(--red);   box-shadow: 0 0 6px var(--red); animation: none; }
+    .status-dot.loading { background: var(--yellow); }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+
+    /* ── Left Sidebar ───────────────────────────────────────────── */
+    #sidebar {
+      position: fixed; top: 84px; left: 0; bottom: 0; z-index: 10;
+      width: var(--panel-w);
+      display: flex; flex-direction: column;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      backdrop-filter: blur(16px);
+    }
+
+    .panel-title {
+      padding: 12px 16px;
+      font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.15em;
+      text-transform: uppercase; color: var(--accent);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; gap: 8px;
+    }
+    .panel-title::before {
+      content: ''; width: 5px; height: 5px; border-radius: 50%;
+      background: var(--accent); box-shadow: 0 0 6px var(--accent);
+    }
+
+    /* Orbit filter buttons */
+    #orbitFilter {
+      display: flex; gap: 4px; padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .filter-btn {
+      flex: 1; padding: 5px 0; border: 1px solid var(--border);
+      background: transparent; color: var(--muted);
+      font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.08em;
+      cursor: pointer; border-radius: 2px; transition: all 0.15s;
+    }
+    .filter-btn:hover, .filter-btn.active {
+      color: var(--accent); border-color: var(--accent);
+      background: rgba(56,189,248,0.08);
+    }
+
+    /* Search */
+    #searchWrap {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    #search {
+      width: 100%; background: rgba(56,189,248,0.05);
+      border: 1px solid var(--border); border-radius: 2px;
+      color: var(--text); font-family: var(--mono); font-size: 0.75rem;
+      padding: 7px 10px; outline: none;
+      transition: border-color 0.15s;
+    }
+    #search::placeholder { color: var(--muted); }
+    #search:focus { border-color: var(--accent); }
+
+    /* Satellite list */
+    #satList {
+      flex: 1; overflow-y: auto;
+      scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+    }
+
+    .sat-item {
+      display: flex; align-items: center; gap: 10px;
+      padding: 9px 14px; cursor: pointer;
+      border-bottom: 1px solid rgba(56,189,248,0.04);
+      transition: background 0.12s;
+    }
+    .sat-item:hover    { background: rgba(56,189,248,0.06); }
+    .sat-item.selected { background: rgba(56,189,248,0.12); border-left: 2px solid var(--accent); }
+
+    .sat-dot {
+      width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+    }
+    .sat-name  { font-family: var(--mono); font-size: 0.72rem; flex: 1; }
+    .sat-badge {
+      font-family: var(--mono); font-size: 0.58rem;
+      padding: 2px 6px; border-radius: 2px; border: 1px solid;
+    }
+
+    /* ── Right Panel ────────────────────────────────────────────── */
+    #rightPanel {
+      position: fixed; top: 84px; right: 0; bottom: 0; z-index: 10;
+      width: var(--panel-w);
+      display: flex; flex-direction: column; gap: 0;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      backdrop-filter: blur(16px);
+      transform: translateX(100%);
+      transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    #rightPanel.visible { transform: translateX(0); }
+    /* When panel-collapsed the panel slides fully off but the tab stays */
+    #rightPanel.visible.panel-collapsed { transform: translateX(calc(100% - 0px)); }
+
+    /* ── Panel collapse tab ─────────────────────────────────────── */
+    /* A slim vertical pill pinned to the left edge of the right panel.
+       It stays fixed to the right viewport edge even when collapsed
+       by using a separate fixed-position element. */
+    #panelCollapseTab {
+      position: fixed;
+      /* sits just left of the right edge; adjusts when panel is open */
+      right: var(--panel-w);
+      top: 50%;
+      transform: translateY(-50%);
+      z-index: 11;
+      width: 20px;
+      height: 64px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-right: none;
+      border-radius: 4px 0 0 4px;
+      backdrop-filter: blur(16px);
+      cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      transition: right 0.35s cubic-bezier(0.16, 1, 0.3, 1),
+                  background 0.15s, box-shadow 0.15s;
+      opacity: 0; pointer-events: none;   /* hidden until panel is open */
+    }
+    #panelCollapseTab.panel-visible {
+      opacity: 1; pointer-events: all;
+    }
+    #panelCollapseTab.panel-collapsed {
+      right: 0;   /* when collapsed, tab sits flush at the right viewport edge */
+      border-radius: 4px 0 0 4px;
+    }
+    #panelCollapseTab:hover {
+      background: rgba(56,189,248,0.1);
+      box-shadow: -4px 0 16px rgba(56,189,248,0.12);
+    }
+    #panelCollapseTab svg {
+      width: 10px; height: 10px;
+      stroke: var(--accent); fill: none; stroke-width: 2;
+      stroke-linecap: round; stroke-linejoin: round;
+      transition: transform 0.3s ease;
+    }
+    #panelCollapseTab.panel-collapsed svg {
+      transform: rotate(180deg);
+    }
+
+    /* Orbital params collapsible header */
+    #orbitParamsHeader {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 16px;
+      font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.15em;
+      text-transform: uppercase; color: var(--accent);
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+      user-select: none;
+      transition: background 0.15s;
+    }
+    #orbitParamsHeader:hover { background: rgba(56,189,248,0.05); }
+    #orbitParamsHeader .header-left {
+      display: flex; align-items: center; gap: 8px;
+    }
+    #orbitParamsHeader .header-left::before {
+      content: ''; width: 5px; height: 5px; border-radius: 50%;
+      background: var(--accent); box-shadow: 0 0 6px var(--accent);
+    }
+    .chevron {
+      font-size: 0.6rem; color: var(--muted);
+      transition: transform 0.25s cubic-bezier(0.16,1,0.3,1);
+      display: inline-block;
+    }
+    .chevron.collapsed { transform: rotate(-90deg); }
+
+    /* Collapsible grid wrapper */
+    #infoGridWrap {
+      overflow: hidden;
+      max-height: 200px;   /* tall enough to never clip content */
+      transition: max-height 0.3s cubic-bezier(0.16,1,0.3,1),
+                  opacity   0.25s ease;
+      opacity: 1;
+    }
+    #infoGridWrap.collapsed {
+      max-height: 0;
+      opacity: 0;
+    }
+
+    /* Orbital params grid */
+    .info-grid {
+      display: grid; grid-template-columns: 1fr 1fr;
+      gap: 1px; background: var(--border);
+    }
+    .info-cell {
+      background: var(--surface); padding: 10px 14px;
+    }
+    .info-label {
+      font-family: var(--mono); font-size: 0.58rem; color: var(--muted);
+      letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 3px;
+    }
+    .info-value {
+      font-family: var(--mono); font-size: 0.82rem; color: var(--green);
+    }
+
+    /* Analyze button */
+    #analyzeBtn {
+      margin: 12px; padding: 11px;
+      background: transparent; border: 1px solid var(--accent);
+      color: var(--accent); font-family: var(--mono); font-size: 0.72rem;
+      letter-spacing: 0.12em; text-transform: uppercase;
+      cursor: pointer; border-radius: 2px;
+      transition: all 0.2s; position: relative; overflow: hidden;
+    }
+    #analyzeBtn:hover:not(:disabled) {
+      background: rgba(56,189,248,0.1); box-shadow: 0 0 20px rgba(56,189,248,0.15);
+    }
+    #analyzeBtn:disabled { opacity: 0.4; cursor: not-allowed; }
+    #analyzeBtn.running::after {
+      content: ''; position: absolute; bottom: 0; left: -100%; height: 2px;
+      width: 100%; background: var(--accent); animation: scanline 1s linear infinite;
+    }
+    @keyframes scanline { to { left: 100%; } }
+
+    /* Risk display */
+    #riskSection {
+      border-top: 1px solid var(--border);
+      padding: 16px 14px 8px;
+    }
+
+    .risk-Pc {
+      font-family: var(--mono); font-size: 2rem; font-weight: 700;
+      text-align: center; letter-spacing: 0.05em; margin-bottom: 4px;
+    }
+    .risk-label-text {
+      font-family: var(--mono); font-size: 0.65rem; letter-spacing: 0.18em;
+      text-align: center; text-transform: uppercase; margin-bottom: 12px;
+    }
+
+    .risk-bar-wrap {
+      margin: 0 0 14px; height: 4px;
+      background: rgba(255,255,255,0.06); border-radius: 2px; overflow: hidden;
+    }
+    .risk-bar { height: 100%; border-radius: 2px; transition: width 1s ease, background 0.5s; }
+
+    .model-badge {
+      text-align: center; font-family: var(--mono); font-size: 0.6rem;
+      color: var(--muted); padding-bottom: 8px;
+    }
+
+    /* Conjunctions list */
+    #conjSection {
+      flex: 1; overflow-y: auto;
+      scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+      border-top: 1px solid var(--border);
+    }
+
+    .conj-item {
+      padding: 10px 14px; border-bottom: 1px solid rgba(56,189,248,0.05);
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 8px;
+    }
+    .conj-info { flex: 1; min-width: 0; }
+    .conj-name { font-family: var(--mono); font-size: 0.7rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .conj-meta { font-family: var(--mono); font-size: 0.6rem; color: var(--muted); margin-top: 2px; }
+    .conj-risk {
+      font-family: var(--mono); font-size: 0.62rem;
+      padding: 3px 8px; border-radius: 2px; border: 1px solid; white-space: nowrap;
+    }
+
+    /* ── Bottom bar ──────────────────────────────────────────────── */
+    #bottomBar {
+      position: fixed; bottom: 0; left: var(--panel-w); right: 0; z-index: 10;
+      height: 28px; display: flex; align-items: center; justify-content: space-between;
+      padding: 0 20px;
+      background: rgba(4,8,15,0.8);
+      border-top: 1px solid var(--border);
+      font-family: var(--mono); font-size: 0.6rem; color: var(--muted);
+      pointer-events: none;
+    }
+
+    /* ── Loading overlay ──────────────────────────────────────────── */
+    #loader {
+      position: fixed; inset: 0; z-index: 100;
+      background: var(--bg);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+      transition: opacity 0.5s;
+    }
+    .loader-logo { font-family: var(--mono); font-size: 1.8rem; color: var(--accent); letter-spacing: 0.15em; }
+    .loader-logo span { color: var(--green); }
+    .loader-bar-wrap { width: 240px; height: 2px; background: rgba(255,255,255,0.06); border-radius: 1px; overflow: hidden; }
+    .loader-bar { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); animation: loadbar 2s ease forwards; }
+    @keyframes loadbar { from{width:0} to{width:100%} }
+    .loader-msg { font-family: var(--mono); font-size: 0.65rem; color: var(--muted); }
+
+    /* ── Toast notifications ─────────────────────────────────────── */
+    #toastWrap {
+      position: fixed; bottom: 40px; right: 20px; z-index: 200;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .toast {
+      background: var(--surface); border: 1px solid var(--border);
+      backdrop-filter: blur(12px); border-radius: 3px;
+      padding: 10px 16px; font-family: var(--mono); font-size: 0.7rem;
+      color: var(--text); min-width: 220px;
+      animation: toastIn 0.3s ease;
+    }
+    .toast.error { border-color: var(--red); color: var(--red); }
+    .toast.success { border-color: var(--green); color: var(--green); }
+    @keyframes toastIn { from{transform:translateX(20px);opacity:0} to{transform:none;opacity:1} }
+
+    /* ── Scrollbar ───────────────────────────────────────────────── */
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+    /* ── Reset View button ────────────────────────────────────────── */
+    #resetViewBtn {
+      position: fixed;
+      bottom: 40px;
+      right: 20px;
+      z-index: 15;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 0.65rem;
+      letter-spacing: 0.1em;
+      padding: 8px 14px;
+      border-radius: 2px;
+      cursor: pointer;
+      backdrop-filter: blur(12px);
+      transition: all 0.2s;
+      display: flex; align-items: center; gap: 7px;
+    }
+    #resetViewBtn:hover {
+      background: rgba(56,189,248,0.12);
+      border-color: var(--accent);
+      box-shadow: 0 0 18px rgba(56,189,248,0.2);
+    }
+    #resetViewBtn:active { transform: scale(0.96); }
+    .reset-icon {
+      display: inline-block;
+      animation: none;
+      transition: transform 0.5s ease;
+    }
+    #resetViewBtn:hover .reset-icon { transform: rotate(-360deg); }
+
+    /* ── Pair Highlight Banner ────────────────────────────────────────── */
+    #pairBanner {
+      position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%);
+      z-index: 20; display: flex; align-items: center; gap: 14px;
+      background: var(--surface); border: 1px solid var(--border);
+      backdrop-filter: blur(16px); border-radius: 3px;
+      padding: 10px 18px; font-family: var(--mono); font-size: 0.68rem;
+      color: var(--text); white-space: nowrap;
+      opacity: 0; pointer-events: none;
+      transition: opacity 0.3s, transform 0.3s;
+      transform: translateX(-50%) translateY(8px);
+    }
+    #pairBanner.visible {
+      opacity: 1; pointer-events: all;
+      transform: translateX(-50%) translateY(0);
+    }
+    .pair-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+    .pair-names { display: flex; align-items: center; gap: 8px; }
+    .pair-name-a { color: var(--accent); font-size: 0.72rem; }
+    .pair-sep { color: var(--muted); }
+    .pair-name-b { font-size: 0.72rem; }
+    .pair-risk-badge {
+      font-size: 0.58rem; padding: 2px 8px; border-radius: 2px; border: 1px solid;
+    }
+    #pairBannerClose {
+      background: transparent; border: 1px solid var(--border); color: var(--muted);
+      font-family: var(--mono); font-size: 0.6rem; padding: 2px 8px;
+      cursor: pointer; border-radius: 2px; transition: all 0.15s; margin-left: 4px;
+    }
+    #pairBannerClose:hover { color: var(--red); border-color: var(--red); }
+
+
+
+    /* ── Maneuver Modal ──────────────────────────────────────────── */
+    #maneuverOverlay {
+      position: fixed; inset: 0; z-index: 300;
+      background: rgba(4,8,15,0.88); backdrop-filter: blur(8px);
+      display: flex; align-items: center; justify-content: center;
+      opacity: 0; pointer-events: none; transition: opacity 0.25s;
+    }
+    #maneuverOverlay.visible { opacity: 1; pointer-events: all; }
+    #maneuverModal {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 4px; width: min(640px, 96vw); max-height: 90vh;
+      overflow-y: auto; box-shadow: 0 0 60px rgba(56,189,248,0.1);
+      animation: modalIn 0.3s cubic-bezier(0.16,1,0.3,1);
+    }
+    @keyframes modalIn { from{transform:translateY(18px) scale(0.97);opacity:0} to{transform:none;opacity:1} }
+    .modal-header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 14px 18px; border-bottom: 1px solid var(--border);
+    }
+    .modal-title { font-family: var(--mono); font-size: 0.78rem; color: var(--accent); letter-spacing: 0.12em; text-transform: uppercase; }
+    #closeManeuver {
+      background: transparent; border: 1px solid var(--border); color: var(--muted);
+      font-family: var(--mono); font-size: 0.68rem; padding: 4px 12px;
+      cursor: pointer; border-radius: 2px; transition: all 0.15s;
+    }
+    #closeManeuver:hover { color: var(--red); border-color: var(--red); }
+    .modal-threat {
+      display: grid; grid-template-columns: repeat(3,1fr);
+      gap: 1px; background: var(--border);
+    }
+    .threat-cell { background: var(--surface); padding: 11px 16px; }
+    .threat-lbl { font-family: var(--mono); font-size: 0.55rem; color: var(--muted); letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 3px; }
+    .threat-val { font-family: var(--mono); font-size: 0.82rem; color: var(--text); }
+    .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+    .modal-section-title { font-family: var(--mono); font-size: 0.6rem; color: var(--muted); letter-spacing: 0.14em; text-transform: uppercase; margin-bottom: 4px; }
+    .maneuver-option {
+      border: 1px solid var(--border); border-radius: 3px;
+      padding: 14px 16px; position: relative; overflow: hidden;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    .maneuver-option:hover { border-color: rgba(56,189,248,0.35); box-shadow: 0 0 16px rgba(56,189,248,0.05); }
+    .maneuver-option::before {
+      content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+    }
+    .maneuver-option.risk-low::before    { background: var(--green); }
+    .maneuver-option.risk-medium::before { background: var(--yellow); }
+    .maneuver-option.risk-high::before   { background: var(--orange); }
+    .opt-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    .opt-type { font-family: var(--mono); font-size: 0.72rem; color: var(--accent); letter-spacing: 0.08em; }
+    .opt-badge {
+      font-family: var(--mono); font-size: 0.58rem;
+      padding: 2px 8px; border-radius: 2px; border: 1px solid;
+    }
+    .opt-badge.risk-low    { color: var(--green);  border-color: var(--green);  background: rgba(52,211,153,0.1); }
+    .opt-badge.risk-medium { color: var(--yellow); border-color: var(--yellow); background: rgba(251,191,36,0.1); }
+    .opt-badge.risk-high   { color: var(--orange); border-color: var(--orange); background: rgba(249,115,22,0.1); }
+    .opt-metrics { display: grid; grid-template-columns: repeat(3,1fr); gap: 10px; margin-bottom: 10px; }
+    .opt-metric-lbl { font-family: var(--mono); font-size: 0.55rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 3px; }
+    .opt-metric-val { font-family: var(--mono); font-size: 0.88rem; color: var(--green); }
+    .opt-desc { font-family: var(--mono); font-size: 0.62rem; color: var(--muted); line-height: 1.6; }
+    .opt-exec { font-family: var(--mono); font-size: 0.58rem; color: var(--text-dim); margin-top: 6px; }
+    .modal-footer {
+      padding: 12px 18px; border-top: 1px solid var(--border);
+      font-family: var(--mono); font-size: 0.58rem; color: var(--muted);
+      text-align: center; line-height: 1.7;
+    }
+    /* Maneuver button on each conjunction row */
+    .conj-maneuver-btn {
+      font-family: var(--mono); font-size: 0.57rem;
+      padding: 3px 8px; border-radius: 2px;
+      border: 1px solid var(--orange); color: var(--orange);
+      background: transparent; cursor: pointer;
+      transition: all 0.15s; white-space: nowrap; margin-top: 5px;
+    }
+    .conj-maneuver-btn:hover { background: rgba(249,115,22,0.12); box-shadow: 0 0 8px rgba(249,115,22,0.2); }
+  </style>
+</head>
+<body>
+
+<!-- Loading screen -->
+<div id="loader">
+  <div class="loader-logo">ORBIT<span>GUARD</span></div>
+  <div class="loader-bar-wrap"><div class="loader-bar"></div></div>
+  <div class="loader-msg" id="loaderMsg">Initializing...</div>
+</div>
+
+<!-- Scanlines -->
+<div id="scanlines"></div>
+
+<!-- Cesium globe -->
+<div id="cesium"></div>
+
+<!-- Reset View button -->
+<button id="resetViewBtn" title="Reset camera to global view">
+  <span class="reset-icon">⟳</span> RESET VIEW
+</button>
+
+<!-- Header -->
+<header id="header">
+  <div class="logo">
+    <div class="logo-orbit"></div>
+    ORBIT<span>GUARD</span>
+  </div>
+  <div class="header-stats">
+    <div class="stat">
+      <span class="stat-val" id="hSatCount">—</span>
+      <span>TRACKED</span>
+    </div>
+    <div class="stat">
+      <span class="stat-val danger" id="hAlerts">0</span>
+      <span>ALERTS</span>
+    </div>
+    <div class="stat">
+      <span class="stat-val" id="hTime">—</span>
+      <span>UTC</span>
+    </div>
+  </div>
+</header>
+
+<!-- Status bar -->
+<div id="statusbar">
+  <div class="status-item">
+    <div class="status-dot loading" id="dotNode"></div>
+    <span id="lblNode">NODE SERVER</span>
+  </div>
+  <div class="status-item">
+    <div class="status-dot loading" id="dotML"></div>
+    <span id="lblML">ML API</span>
+  </div>
+  <div class="status-item">
+    <div class="status-dot loading" id="dotModel"></div>
+    <span id="lblModel">MODEL</span>
+  </div>
+  <span style="margin-left:auto" id="statusMsg">Connecting...</span>
+</div>
+
+<!-- Left sidebar: satellite list -->
+<aside id="sidebar">
+  <div class="panel-title">Satellite Catalog</div>
+  <div id="orbitFilter">
+    <button class="filter-btn active" data-orbit="ALL">ALL</button>
+    <button class="filter-btn" data-orbit="LEO">LEO</button>
+    <button class="filter-btn" data-orbit="MEO">MEO</button>
+    <button class="filter-btn" data-orbit="GEO">GEO</button>
+    <button class="filter-btn" data-orbit="POLAR">POLAR</button>
+  </div>
+  <div id="searchWrap">
+    <input id="search" type="text" placeholder="Search satellite..."/>
+  </div>
+
+  <div id="satList">
+    <div style="padding:20px;text-align:center;font-family:var(--mono);font-size:0.7rem;color:var(--muted)">
+      Loading catalog...
+    </div>
+  </div>
+</aside>
+
+<!-- Panel collapse tab (always present, visible only when panel is open) -->
+<button id="panelCollapseTab" title="Collapse panel for full globe view" aria-label="Toggle analysis panel">
+  <!-- Chevron pointing left = collapse; rotates right = expand -->
+  <svg viewBox="0 0 10 10">
+    <polyline points="7,2 3,5 7,8"/>
+  </svg>
+</button>
+
+<!-- Right panel: analysis results -->
+<div id="rightPanel">
+  <div id="orbitParamsHeader" role="button" aria-expanded="true" aria-controls="infoGridWrap" title="Toggle orbital parameters">
+    <span class="header-left">Orbital Parameters</span>
+    <span class="chevron" id="orbitChevron">&#9660;</span>
+  </div>
+  <div id="infoGridWrap">
+    <div class="info-grid">
+      <div class="info-cell"><div class="info-label">Name</div><div class="info-value" id="iName">—</div></div>
+      <div class="info-cell"><div class="info-label">NORAD ID</div><div class="info-value" id="iNorad">—</div></div>
+      <div class="info-cell"><div class="info-label">Orbit Type</div><div class="info-value" id="iOrbit">—</div></div>
+      <div class="info-cell"><div class="info-label">Altitude</div><div class="info-value" id="iAlt">—</div></div>
+      <div class="info-cell"><div class="info-label">Inclination</div><div class="info-value" id="iInc">—</div></div>
+      <div class="info-cell"><div class="info-label">Period</div><div class="info-value" id="iPeriod">—</div></div>
+    </div>
+  </div>
+
+  <button id="analyzeBtn" disabled>▶ &nbsp; Run Conjunction Analysis</button>
+
+  <div id="riskSection" style="display:none">
+    <div class="risk-Pc" id="riskPc">—</div>
+    <div class="risk-label-text" id="riskLabel">—</div>
+    <div class="risk-bar-wrap">
+      <div class="risk-bar" id="riskBar" style="width:0%"></div>
+    </div>
+    <div class="model-badge" id="modelBadge"></div>
+  </div>
+
+  <div class="panel-title" id="conjTitle" style="display:none">Nearby Objects</div>
+  <div id="conjSection" style="display:none"></div>
+</div>
+
+<!-- Bottom bar -->
+<div id="bottomBar">
+  <span>DATA: CELESTRAK GP TLE</span>
+  <span id="bTime">—</span>
+  <span>SGP4 + RANDOM FOREST</span>
+</div>
+
+<!-- Maneuver Modal Overlay -->
+<div id="maneuverOverlay">
+  <div id="maneuverModal">
+    <div class="modal-header">
+      <div class="modal-title">⚙&nbsp; Evasive Maneuver Suggestions</div>
+      <button id="closeManeuver">✕ Close</button>
+    </div>
+    <div class="modal-threat" id="modalThreat"><!-- filled by JS --></div>
+    <div class="modal-body">
+      <div class="modal-section-title">Computed Maneuver Options</div>
+      <div id="modalOptions"><!-- filled by JS --></div>
+    </div>
+    <div class="modal-footer">
+      ⚠ &nbsp;Maneuver ΔV values are computed using simplified Hill / Clohessy-Wiltshire orbital mechanics.<br>
+      All operational decisions must be validated by certified conjunction assessment services (e.g. NASA CARA, LeoLabs).
+    </div>
+  </div>
+</div>
+
+<!-- Conjunction Pair Highlight Banner -->
+<div id="pairBanner">
+  <div class="pair-dot" id="pairDotA"></div>
+  <div class="pair-names">
+    <span class="pair-name-a" id="pairNameA">—</span>
+    <span class="pair-sep">↔</span>
+    <span class="pair-name-b" id="pairNameB">—</span>
+  </div>
+  <div class="pair-risk-badge" id="pairRiskBadge">—</div>
+  <span style="color:var(--muted);font-size:0.58rem">PAIR VIEW</span>
+  <button id="pairBannerClose">✕</button>
+</div>
+
+<!-- Toast container -->
+<div id="toastWrap"></div>
+
+<script>
+// ═══════════════════════════════════════════════════════
+//  OrbitGuard Frontend
+//  Communicates with Node.js backend (/api/*)
+// ═══════════════════════════════════════════════════════
+
+const API = '';   // same origin — Node serves both frontend and API
+
+// ── Orbit colours ────────────────────────────────────────
+const ORBIT_COLORS = { LEO:'#38bdf8', MEO:'#a78bfa', GEO:'#fbbf24', POLAR:'#34d399' };
+const RISK_COLORS  = { NOMINAL:'#34d399', CAUTION:'#fbbf24', WARNING:'#f97316', CRITICAL:'#f43f5e' };
+
+// ── State ─────────────────────────────────────────────────
+let viewer, satellites = [], satEntities = [], selectedSat = null;
+let currentFilter = 'ALL', alerts = 0;
+
+// ── Risk registry & pair highlight state ───────────────────────────────
+// noradId → { maxPc, conjunctionCount, overallRisk, conjunctions, sat }
+const riskRegistry = new Map();
+let pairHighlightActive = false;
+let _pulseInterval     = null;
+let _pairOrbitEntities = [];   // extra Cesium entities added during pair-view (orbit rings + conj line)
+
+// ═══════════════════════════════════════════════════════
+//  Toast
+// ═══════════════════════════════════════════════════════
+function toast(msg, type = 'info', duration = 4000) {
+  const t = document.createElement('div');
+  t.className = `toast ${type}`;
+  t.textContent = msg;
+  document.getElementById('toastWrap').appendChild(t);
+  setTimeout(() => t.remove(), duration);
+}
+
+// ═══════════════════════════════════════════════════════
+//  Status bar
+// ═══════════════════════════════════════════════════════
+async function checkStatus() {
+  try {
+    const r    = await fetch(`${API}/api/status`);
+    const data = await r.json();
+
+    // Node server (if we got here, it's online)
+    setStatus('Node', 'online', 'NODE SERVER: ONLINE');
+
+    // ML API
+    if (data.python_api === 'online') {
+      setStatus('ML', 'online', 'ML API: ONLINE');
+    } else {
+      setStatus('ML', 'offline', 'ML API: OFFLINE');
+      toast('ML API is offline — using Chan Pc fallback', 'error');
+    }
+
+    // Model
+    if (data.models_loaded?.length > 0) {
+      setStatus('Model', 'online', `MODEL: RF (${data.models_loaded.join('/')})`);
+    } else {
+      setStatus('Model', 'offline', 'MODEL: FALLBACK (Chan)');
+    }
+
+    document.getElementById('statusMsg').textContent =
+      data.using_fallback ? 'Using Chan Pc fallback' : `RF models loaded: ${data.models_loaded?.join(', ')}`;
+
+  } catch {
+    setStatus('Node', 'offline', 'NODE SERVER: ERROR');
+  }
+}
+
+function setStatus(which, state, label) {
+  const dot = document.getElementById(`dot${which}`);
+  const lbl = document.getElementById(`lbl${which}`);
+  dot.className = `status-dot ${state}`;
+  if (lbl) lbl.textContent = label;
+}
+
+// ═══════════════════════════════════════════════════════
+//  Load config (Cesium token) from backend
+// ═══════════════════════════════════════════════════════
+async function loadConfig() {
+  try {
+    const r = await fetch(`${API}/api/config`);
+    const c = await r.json();
+    if (c.cesiumToken) Cesium.Ion.defaultAccessToken = c.cesiumToken;
+  } catch {
+    console.warn('Could not load config from backend.');
+  }
+}
+
+// ═══════════════════════════════════════════════════════
+//  Init Cesium
+// ═══════════════════════════════════════════════════════
+async function initCesium() {
+  // Create viewer immediately with no terrain — globe appears instantly.
+  // Terrain is fetched in the background and applied when it arrives.
+  // This removes the 3-8 second Cesium ion network wait from the boot chain.
+  viewer = new Cesium.Viewer('cesium', {
+    animation:            false,
+    baseLayerPicker:      false,
+    fullscreenButton:     false,
+    geocoder:             false,
+    homeButton:           false,
+    infoBox:              false,
+    sceneModePicker:      false,
+    selectionIndicator:   false,
+    timeline:             false,
+    navigationHelpButton: false,
+    creditContainer:      document.createElement('div'),
+  });
+
+  viewer.scene.backgroundColor             = Cesium.Color.fromCssColorString('#04080f');
+  viewer.scene.globe.enableLighting        = false;   // on once terrain arrives
+  viewer.scene.globe.atmosphereBrightShift = 0.15;
+
+  // Background terrain fetch — does NOT block the rest of boot()
+  Cesium.createWorldTerrainAsync().then(tp => {
+    viewer.terrainProvider = tp;
+    viewer.scene.globe.enableLighting = true;
+  }).catch(() => {
+    console.warn('Cesium World Terrain unavailable — using flat globe');
+  });
+
+  // Click handler
+  viewer.screenSpaceEventHandler.setInputAction(movement => {
+    const picked = viewer.scene.pick(movement.position);
+    if (Cesium.defined(picked) && picked.id) {
+      // Entity IDs are now stable strings: "sat-25544"
+      // Support both the new string ID and the legacy _noradId fallback
+      const entityId = picked.id.id || '';
+      const noradId  = entityId.startsWith('sat-')
+        ? parseInt(entityId.replace('sat-', ''), 10)
+        : picked.id._noradId;
+      if (noradId) {
+        const sat = satellites.find(s => s.noradId === noradId);
+        if (sat) selectSatellite(sat);
+      }
+    }
+  }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+}
+
+// ═══════════════════════════════════════════════════════
+//  Load satellites from Node backend
+// ═══════════════════════════════════════════════════════
+async function loadSatellites() {
+  // Show a placeholder in the sidebar immediately — user can see the UI
+  // is responsive even before the catalog arrives.
+  document.getElementById('satList').innerHTML =
+    `<div style="padding:20px;font-family:var(--mono);font-size:0.7rem;color:var(--text-dim)">
+       Fetching catalog...
+     </div>`;
+
+  try {
+    const r    = await fetch(`${API}/api/satellites`);
+    const data = await r.json();
+
+    if (data.error) throw new Error(data.message);
+
+    satellites = data;
+    document.getElementById('hSatCount').textContent = satellites.length;
+
+    // Render the sidebar list immediately — user can browse and select
+    // satellites while the globe rendering is still in progress.
+    renderList(satellites);
+
+    // Render on globe — this is the slow part (SGP4 for up to 50 satellites).
+    // It runs after the list is visible, so the sidebar is already usable.
+    await renderSatellites(satellites);
+    toast(`Loaded ${satellites.length} satellites`, 'success');
+
+  } catch (err) {
+    toast(`Catalog error: ${err.message}`, 'error', 6000);
+    document.getElementById('satList').innerHTML =
+      `<div style="padding:20px;font-family:var(--mono);font-size:0.7rem;color:var(--red)">
+        Failed to load catalog.<br>Is the Python API running?
+       </div>`;
+  }
+}
+
+// ═══════════════════════════════════════════════════════
+//  Render satellites on globe using satellite.js SGP4
+// ═══════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════
+//  SGP4 helpers
+// ═══════════════════════════════════════════════════════
+
+// Cache parsed satrec objects — computed once per satellite, never again
+const satrecCache = new Map();
+
+function getSatrec(sat) {
+  if (!satrecCache.has(sat.noradId)) {
+    if (!sat.tle1 || !sat.tle2) return null;
+    try { satrecCache.set(sat.noradId, satellite.twoline2satrec(sat.tle1, sat.tle2)); }
+    catch { return null; }
+  }
+  return satrecCache.get(sat.noradId);
+}
+
+// Propagate satrec to a JS Date → Cesium Cartesian3 (ECEF metres)
+function sgp4Position(satrec, date) {
+  try {
+    const posVel = satellite.propagate(satrec, date);
+    if (!posVel || !posVel.position) return null;
+    const gmst = satellite.gstime(date);
+    const geo  = satellite.eciToGeodetic(posVel.position, gmst);
+    return Cesium.Cartesian3.fromRadians(geo.longitude, geo.latitude, geo.height * 1000);
+  } catch { return null; }
+}
+
+// ═══════════════════════════════════════════════════════
+//  SampledPositionProperty builder
+//  — pre-computes N hours of orbit samples, hands them
+//    to Cesium. No update loop. No crashes. Cesium
+//    interpolates natively using its own internal clock.
+// ═══════════════════════════════════════════════════════
+
+// How many satellites get full SampledPositionProperty (animated).
+// The rest are static dots — cheaper to build, no SGP4 loop.
+// 50 is a good balance: enough to look alive without a long initial wait.
+const MAX_ANIMATED  = 50;
+
+// Sample resolution and window for animated satellites
+const SAMPLE_STEP_S = 90;    // SGP4 call every 90s — fast initial render
+                              // Lagrange interpolation keeps movement smooth
+const SAMPLE_HOURS  = 1.5;   // pre-compute 1.5 hours ahead
+
+// Tracks which entity belongs to which satellite (for click + selectSatellite)
+// { entity, sat } — same shape as before so nothing else in the file needs changing
+// satEntities is declared in the global scope block above
+
+function buildSampledPosition(satrec, startDate, hours, stepSeconds) {
+  // Returns a SampledPositionProperty spanning [startDate, startDate + hours]
+  // with Lagrange interpolation so Cesium draws smooth movement between samples.
+  const prop  = new Cesium.SampledPositionProperty();
+  const steps = Math.ceil((hours * 3600) / stepSeconds);
+
+  for (let i = 0; i <= steps; i++) {
+    const date = new Date(startDate.getTime() + i * stepSeconds * 1000);
+    const pos  = sgp4Position(satrec, date);
+    if (pos) {
+      prop.addSample(Cesium.JulianDate.fromDate(date), pos);
+    }
+  }
+
+  // Lagrange degree 5 gives smooth arc between 60-second samples
+  prop.setInterpolationOptions({
+    interpolationAlgorithm : Cesium.LagrangePolynomialApproximation,
+    interpolationDegree    : 5,
+  });
+
+  return prop;
+}
+
+function staticFallbackPosition(sat) {
+  // Used when TLEs are missing — place dot at approximate orbital altitude
+  const alt   = (sat.altitudeKm || 400) * 1000;
+  const angle = (sat.noradId % 360) * (Math.PI / 180);
+  const inc   = (sat.inclination || 0) * (Math.PI / 180);
+  return new Cesium.Cartesian3(
+    (6371000 + alt) * Math.cos(angle),
+    (6371000 + alt) * Math.sin(angle) * Math.cos(inc),
+    (6371000 + alt) * Math.sin(angle) * Math.sin(inc)
+  );
+}
+
+// ── Main render function ───────────────────────────────
+async function renderSatellites(sats) {
+  satEntities = [];
+
+  // Suspend all entity-change events during bulk insertion
+  viewer.entities.suspendEvents();
+
+  try {
+    const now   = new Date();
+    let animated = 0;
+
+    // Batch processing — yield to the browser every 50 satellites
+    // so the UI thread never blocks long enough to trigger a watchdog
+    const BATCH = 20;   // smaller batches = more browser yields = no tab freeze
+
+    for (let start = 0; start < sats.length; start += BATCH) {
+      const batch = sats.slice(start, start + BATCH);
+
+      for (const sat of batch) {
+        const color  = Cesium.Color.fromCssColorString(ORBIT_COLORS[sat.orbitType] || '#38bdf8');
+        const satrec = getSatrec(sat);
+
+        // ── Choose position strategy ───────────────────
+        // First MAX_ANIMATED satellites with valid TLEs get a SampledPositionProperty
+        // (Cesium animates them automatically — no setInterval needed at all).
+        // Everything else gets a single static Cartesian3 — just a frozen dot.
+        let positionValue;
+        let showPath = false;
+
+        if (satrec && animated < MAX_ANIMATED) {
+          positionValue = buildSampledPosition(satrec, now, SAMPLE_HOURS, SAMPLE_STEP_S);
+          showPath      = true;   // path uses the same SampledPositionProperty for free
+          animated++;
+        } else if (satrec) {
+          // Beyond MAX_ANIMATED — static dot at current position, no animation
+          positionValue = sgp4Position(satrec, now) || staticFallbackPosition(sat);
+        } else {
+          // No TLE data — approximate static position
+          positionValue = staticFallbackPosition(sat);
+        }
+
+        // ── Add entity to Cesium ───────────────────────
+        const entity = viewer.entities.add({
+          id      : `sat-${sat.noradId}`,   // stable string ID for lookup
+          _noradId: sat.noradId,            // custom field for click handler
+          name    : sat.name,
+          position: positionValue,          // either Sampled or static Cartesian3
+
+          point: {
+            pixelSize      : sat.orbitType === 'GEO' ? 6 : 4,
+            color          : color,
+            outlineColor   : color.withAlpha(0.4),
+            outlineWidth   : 2,
+            scaleByDistance: new Cesium.NearFarScalar(1e6, 1.5, 1e8, 0.5),
+          },
+
+          label: {
+            text           : sat.name,
+            font           : '10px Space Mono',
+            fillColor      : color,
+            outlineColor   : Cesium.Color.fromCssColorString('#04080f'),
+            outlineWidth   : 2,
+            style          : Cesium.LabelStyle.FILL_AND_OUTLINE,
+            pixelOffset    : new Cesium.Cartesian2(10, -8),
+            scaleByDistance: new Cesium.NearFarScalar(1e6, 1, 1e7, 0),
+            show           : false,   // revealed on selectSatellite()
+          },
+
+          // ── Orbit trail ──────────────────────────────
+          // Path is driven by the SampledPositionProperty above —
+          // Cesium draws it automatically with zero extra code.
+          // For static dots showPath is false so no trail is drawn.
+          path: {
+            show        : showPath,
+            resolution  : 120,           // interpolation resolution (seconds)
+            leadTime    : 0,             // don't show future path
+            trailTime   : SAMPLE_HOURS * 3600,  // show full sampled window as trail
+            width       : 1,
+            material    : new Cesium.PolylineGlowMaterialProperty({
+              glowPower: 0.08,
+              color    : color.withAlpha(0.18),
+            }),
+          },
+        });
+
+        satEntities.push({ entity, sat });
+      }
+
+      // Yield to browser between batches — keeps UI responsive during load
+      await new Promise(r => setTimeout(r, 0));
+    }
+
+  } finally {
+    // Always resume even if an error occurred mid-loop
+    viewer.entities.resumeEvents();
+  }
+
+  // ── Start Cesium's clock so animated satellites actually move ──
+  // Set start/stop times to bracket the pre-computed sample window so
+  // Cesium can interpolate positions correctly from the first frame.
+  const clockNow  = new Date();
+  const clockStop = new Date(clockNow.getTime() + SAMPLE_HOURS * 3600 * 1000);
+  viewer.clock.startTime      = Cesium.JulianDate.fromDate(clockNow);
+  viewer.clock.stopTime       = Cesium.JulianDate.fromDate(clockStop);
+  viewer.clock.currentTime    = Cesium.JulianDate.fromDate(clockNow);
+  viewer.clock.clockRange     = Cesium.ClockRange.UNBOUNDED;  // don't loop or stop
+  viewer.clock.multiplier     = 60;     // 1 real second = 1 orbital minute (good visual speed)
+  viewer.clock.clockStep      = Cesium.ClockStep.SYSTEM_CLOCK_MULTIPLIER;
+  viewer.clock.shouldAnimate  = true;
+
+  // NOTE: No setInterval(updatePositions) here — it is gone entirely.
+  // Cesium's internal clock now drives all position updates natively.
+}
+
+// updatePositions() is no longer needed and has been removed.
+// The SampledPositionProperty + Cesium clock replaces it completely.
+
+// ═══════════════════════════════════════════════════════
+//  Satellite list UI
+// ═══════════════════════════════════════════════════════
+function renderList(sats) {
+  const list = document.getElementById('satList');
+
+  if (!sats.length) {
+    list.innerHTML = `<div style="padding:20px;font-family:var(--mono);font-size:0.7rem;color:var(--muted)">No results</div>`;
+    return;
+  }
+
+  list.innerHTML = sats.map(sat => {
+    const color   = ORBIT_COLORS[sat.orbitType] || '#38bdf8';
+    const active  = selectedSat?.noradId === sat.noradId ? 'selected' : '';
+    return `
+      <div class="sat-item ${active}" data-norad="${sat.noradId}">
+        <div class="sat-dot" style="background:${color};box-shadow:0 0 5px ${color}"></div>
+        <div class="sat-name">${sat.name}</div>
+        <div class="sat-badge" style="color:${color};border-color:${color}40">${sat.orbitType}</div>
+      </div>`;
+  }).join('');
+
+  list.querySelectorAll('.sat-item').forEach(el => {
+    el.addEventListener('click', () => {
+      const norad = parseInt(el.dataset.norad);
+      const sat   = satellites.find(s => s.noradId === norad);
+      if (sat) selectSatellite(sat);
+    });
+  });
+}
+
+// ═══════════════════════════════════════════════════════
+//  Select satellite
+// ═══════════════════════════════════════════════════════
+function selectSatellite(sat) {
+  selectedSat = sat;
+
+  // Update list highlight
+  renderList(getFilteredSats());
+
+  // Hide all labels and orbit trails, then reveal only the selected one.
+  // This keeps the globe uncluttered — only the active satellite shows its trail.
+  satEntities.forEach(({ entity }) => {
+    if (entity.label) entity.label.show = false;
+    if (entity.path)  entity.path.show  = false;
+  });
+
+  const found = satEntities.find(e => e.sat.noradId === sat.noradId);
+  if (found) {
+    if (found.entity.label) found.entity.label.show = true;
+    // Show orbit trail only for the selected satellite
+    if (found.entity.path)  found.entity.path.show  = true;
+    // Camera intentionally NOT moved — global view is preserved on selection.
+  }
+
+  // Fill orbital parameters
+  document.getElementById('iName').textContent   = sat.name.length > 16 ? sat.name.slice(0,16)+'…' : sat.name;
+  document.getElementById('iNorad').textContent  = sat.noradId;
+  document.getElementById('iOrbit').textContent  = sat.orbitType;
+  document.getElementById('iAlt').textContent    = sat.altitudeKm + ' km';
+  document.getElementById('iInc').textContent    = sat.inclination + '°';
+  document.getElementById('iPeriod').textContent = sat.periodMin + ' min';
+
+  // Show panel and reveal the collapse tab
+  const panel    = document.getElementById('rightPanel');
+  const tab      = document.getElementById('panelCollapseTab');
+  panel.classList.add('visible');
+  panel.classList.remove('panel-collapsed');   // always open fresh when selecting
+  tab.classList.add('panel-visible');
+  tab.classList.remove('panel-collapsed');
+  document.getElementById('riskSection').style.display   = 'none';
+  document.getElementById('conjSection').style.display   = 'none';
+  document.getElementById('conjTitle').style.display     = 'none';
+
+  const btn = document.getElementById('analyzeBtn');
+  btn.disabled = false;
+  btn.classList.remove('running');
+  btn.textContent = '▶  Run Conjunction Analysis';
+}
+
+// ═══════════════════════════════════════════════════════
+//  Run Analysis — polling-based, never times out
+// ═══════════════════════════════════════════════════════
+async function runAnalysis() {
+  if (!selectedSat) return;
+
+  const btn        = document.getElementById('analyzeBtn');
+  const HOURS      = 24;   // reduced from 48 — faster and TLEs degrade beyond 24h anyway
+  const POLL_MS    = 2000; // poll every 2 seconds
+  const MAX_POLLS  = 60;   // 60 × 2s = 2 minutes max wait
+
+  btn.disabled = true;
+  btn.classList.add('running');
+  btn.textContent = '⟳  Starting...';
+
+  try {
+    // ── Step 1: Start the job — returns immediately with job_id ──────────────
+    const startResp = await fetch(
+      `${API}/api/analyze/${selectedSat.noradId}?hours=${HOURS}`
+    );
+    const startData = await startResp.json();
+
+    // Cache hit — result already available, no polling needed
+    if (startData.cached || startData.overallRisk !== undefined) {
+      displayRisk(startData);
+      finishAnalysis(btn, startData);
+      return;
+    }
+
+    if (startData.error) throw new Error(startData.message || startData.error);
+
+    const { job_id, cacheKey } = startData;
+    if (!job_id) throw new Error('No job_id returned from server');
+
+    toast(`Analysis started — screening ${selectedSat.name}...`, 'info', 3000);
+
+    // ── Step 2: Poll until done ───────────────────────────────────────────────
+    let polls = 0;
+    while (polls < MAX_POLLS) {
+      await new Promise(r => setTimeout(r, POLL_MS));
+      polls++;
+
+      const pollResp = await fetch(
+        `${API}/api/analyze/poll/${job_id}?cacheKey=${encodeURIComponent(cacheKey || '')}`
+      );
+      const pollData = await pollResp.json();
+
+      // Update button with live progress
+      const pct = pollData.progress || 0;
+      btn.textContent = `⟳  Analyzing... ${pct}%`;
+
+      if (pollData.status === 'error') {
+        throw new Error(pollData.error || 'Analysis failed on server');
+      }
+
+      if (pollData.status === 'done' && pollData.result) {
+        displayRisk(pollData.result);
+        finishAnalysis(btn, pollData.result);
+        return;
+      }
+
+      // Still running — keep polling
+    }
+
+    // Timed out on client side
+    throw new Error('Analysis took too long. Try a shorter window or smaller catalog.');
+
+  } catch (err) {
+    toast(`Analysis failed: ${err.message}`, 'error', 6000);
+    btn.textContent = '▶  Run Conjunction Analysis';
+    btn.disabled    = false;
+    btn.classList.remove('running');
+  }
+}
+
+function finishAnalysis(btn, data) {
+  // Update alert counter in header
+  if (data.overallRisk && data.overallRisk !== 'NOMINAL') {
+    alerts++;
+    document.getElementById('hAlerts').textContent = alerts;
+  }
+
+  // ── Populate risk registry ─────────────────────────────────────────────
+  if (selectedSat && data.maxPc !== undefined) {
+    riskRegistry.set(selectedSat.noradId, {
+      maxPc:            data.maxPc,
+      conjunctionCount: data.conjunctionCount || 0,
+      overallRisk:      data.overallRisk || 'NOMINAL',
+      conjunctions:     data.conjunctions || [],
+      sat:              selectedSat,
+    });
+  }
+
+  // ── Isolation view: show only the primary + all conjunction partners ──────
+  if (data.conjunctions?.length > 0 && selectedSat) {
+    highlightConjunctionGroup(selectedSat, data.conjunctions);
+  } else {
+    restoreAllSatellites();
+  }
+
+  btn.textContent = '↺  Re-run Analysis';
+  btn.disabled    = false;
+  btn.classList.remove('running');
+  const elapsed = data.elapsedS ? ` in ${data.elapsedS}s` : '';
+  toast(`Done${elapsed} — ${data.conjunctionCount} conjunctions found`, 'success');
+}
+
+// ═══════════════════════════════════════════════════════
+//  Display risk results
+// ═══════════════════════════════════════════════════════
+function displayRisk(data) {
+  const pct   = (data.maxPc * 100).toFixed(4);
+  const color = RISK_COLORS[data.overallRisk] || '#34d399';
+
+  document.getElementById('riskSection').style.display = 'block';
+  document.getElementById('riskPc').textContent        = pct + '%';
+  document.getElementById('riskPc').style.color        = color;
+  document.getElementById('riskLabel').textContent     = riskDescription(data.overallRisk);
+  document.getElementById('riskLabel').style.color     = color;
+  document.getElementById('modelBadge').textContent    = `MODEL: ${data.modelUsed?.toUpperCase()} · ${data.screeningHours}H WINDOW`;
+
+  const bar = document.getElementById('riskBar');
+  bar.style.width      = Math.min(100, data.maxPc * 100 * 500) + '%';
+  bar.style.background = color;
+
+  // Conjunctions
+  if (data.conjunctions?.length > 0) {
+    document.getElementById('conjTitle').style.display   = 'block';
+    document.getElementById('conjSection').style.display = 'block';
+
+    const conjSection = document.getElementById('conjSection');
+    conjSection.innerHTML = data.conjunctions.map((c, idx) => {
+      const rc     = RISK_COLORS[c.riskLevel] || '#34d399';
+      const pcPct  = (c.Pc * 100).toFixed(4);
+      const canMnv = (c.riskLevel === 'WARNING' || c.riskLevel === 'CRITICAL');
+      return `
+        <div class="conj-item" data-conj-idx="${idx}">
+          <div class="conj-info">
+            <div class="conj-name">${c.name}</div>
+            <div class="conj-meta">
+              ${c.missDistanceKm.toFixed(2)} km · ${c.relVelocityKms.toFixed(2)} km/s · TCA ${c.timeToTcaHours.toFixed(1)}h
+            </div>
+            ${canMnv ? `<button class="conj-maneuver-btn" data-conj-idx="${idx}">⚠ Suggest Maneuver</button>` : ''}
+          </div>
+          <div class="conj-risk" style="color:${rc};border-color:${rc}44;background:${rc}11">
+            ${pcPct}%
+          </div>
+        </div>`;
+    }).join('');
+
+    // Wire maneuver buttons — store conjunctions for the click handler
+    const _conjData = data.conjunctions;
+    conjSection.querySelectorAll('.conj-maneuver-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx  = parseInt(btn.dataset.conjIdx);
+        const conj = _conjData[idx];
+        if (conj && selectedSat) showManeuverModal(selectedSat, conj);
+      });
+    });
+
+  } else {
+    document.getElementById('conjTitle').style.display   = 'none';
+    document.getElementById('conjSection').style.display = 'none';
+  }
+}
+
+function riskDescription(level) {
+  return {
+    NOMINAL:  'NOMINAL — No Immediate Threat',
+    CAUTION:  'CAUTION — Monitor Closely',
+    WARNING:  'WARNING — Maneuver Recommended',
+    CRITICAL: '⚠ CRITICAL — Immediate Action Required',
+  }[level] || level;
+}
+
+// ═══════════════════════════════════════════════════════
+//  Restore all satellites to normal appearance
+// ═══════════════════════════════════════════════════════
+function restoreAllSatellites() {
+  satEntities.forEach(({ entity, sat }) => {
+    const color = Cesium.Color.fromCssColorString(ORBIT_COLORS[sat.orbitType] || '#38bdf8');
+    entity.show = (currentFilter === 'ALL' || sat.orbitType === currentFilter);
+    if (entity.point) {
+      entity.point.color        = color;
+      entity.point.pixelSize    = sat.orbitType === 'GEO' ? 6 : 4;
+      entity.point.outlineColor = color.withAlpha(0.4);
+      entity.point.outlineWidth = 2;
+    }
+  });
+}
+
+// ═══════════════════════════════════════════════════════
+//  Conjunction Isolation View
+//  Shows ONLY the primary + ALL conjunction partners.
+//  Every other satellite is hidden. Orbits are drawn as
+//  static rings (no animation needed).
+// ═══════════════════════════════════════════════════════
+
+function clearPairHighlight() {
+  if (_pulseInterval) { clearInterval(_pulseInterval); _pulseInterval = null; }
+  // Remove orbit-ring / conjunction-line entities we added
+  _pairOrbitEntities.forEach(e => { try { viewer.entities.remove(e); } catch (_) {} });
+  _pairOrbitEntities = [];
+  pairHighlightActive = false;
+  // Restore clock animation
+  if (viewer) {
+    viewer.clock.shouldAnimate = true;
+    viewer.clock.multiplier    = 60;
+  }
+  document.getElementById('pairBanner').classList.remove('visible');
+}
+
+// buildOrbitRingPositions — sample a complete orbit (one full period) via SGP4.
+// Returns an array of static Cesium Cartesian3 points — no animation.
+// satrec.no is mean motion in rad/min → T_seconds = 2π / no × 60
+function buildOrbitRingPositions(satrec) {
+  const T_s   = (2 * Math.PI / satrec.no) * 60; // full period in seconds
+  const epoch = new Date();                       // snapshot at "now"
+  const STEPS = 360;                              // one sample per degree → very smooth ring
+  const pts   = [];
+  for (let i = 0; i <= STEPS; i++) {
+    const t   = new Date(epoch.getTime() + (i / STEPS) * T_s * 1000);
+    const pos = sgp4Position(satrec, t);
+    if (pos) pts.push(pos);
+  }
+  return pts;
+}
+
+// Freeze the globe clock so the satellite dots stay at their computed
+// positions and match the static orbit rings.
+function freezeClockForIsolation() {
+  if (!viewer) return;
+  viewer.clock.shouldAnimate = false;
+  viewer.clock.currentTime   = Cesium.JulianDate.fromDate(new Date());
+}
+
+// ── Risk colour helpers ──────────────────────────────────────────────────
+const CONJ_PARTNER_COLORS = {
+  CRITICAL : '#f43f5e',
+  WARNING  : '#f97316',
+  CAUTION  : '#fbbf24',
+  NOMINAL  : '#34d399',
+};
+const CONJ_DOT_SIZES = {
+  CRITICAL : { size: 12, outlineW: 4 },
+  WARNING  : { size: 11, outlineW: 3 },
+  CAUTION  : { size: 9,  outlineW: 2 },
+  NOMINAL  : { size: 7,  outlineW: 2 },
+};
+const CONJ_LINE_COLORS = {
+  CRITICAL : '#f43f5e',
+  WARNING  : '#f97316',
+  CAUTION  : '#fbbf24',
+  NOMINAL  : '#34d399',
+};
+const CONJ_GLOW_POWER = {
+  CRITICAL : 0.45,
+  WARNING  : 0.30,
+  CAUTION  : 0.20,
+  NOMINAL  : 0.15,
+};
+
+// ── Fetch TLE data for a single satellite from the backend ──────────────
+// Used when a conjunction partner is not present in the pre-loaded catalog.
+async function fetchPartnerTle(noradId) {
+  if (!noradId) return null;
+  try {
+    // The backend /api/satellites endpoint returns the full list;
+    // we request with a noradId query param so the server can filter
+    // (falls back to client-side filter if the server ignores the param).
+    const r    = await fetch(`${API}/api/satellites?noradId=${noradId}`);
+    const data = await r.json();
+    // data may be an array (full list) or a single object
+    const arr  = Array.isArray(data) ? data : [data];
+    const sat  = arr.find(s => Number(s.noradId) === Number(noradId));
+    return sat || null;
+  } catch {
+    return null;
+  }
+}
+
+// ── Satellite icon builder ────────────────────────────────────────────────
+// Draws a generic satellite silhouette on a canvas and returns a data URL.
+// Results are cached per colour so we never draw more than once per hue.
+const _satIconCache = new Map();
+
+function buildSatelliteIconUrl(hexColor) {
+  if (_satIconCache.has(hexColor)) return _satIconCache.get(hexColor);
+
+  const S  = 64;                           // canvas size
+  const cx = S / 2, cy = S / 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = S;
+  const ctx = canvas.getContext('2d');
+
+  // ── Glow halo ─────────────────────────────────────────────────────
+  const grd = ctx.createRadialGradient(cx, cy, 6, cx, cy, 28);
+  grd.addColorStop(0, hexColor + 'aa');
+  grd.addColorStop(1, hexColor + '00');
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 0, S, S);
+
+  ctx.save();
+  ctx.strokeStyle = hexColor;
+  ctx.fillStyle   = hexColor;
+
+  // ── Central body ──────────────────────────────────────────────────
+  const bw = 10, bh = 14;
+  ctx.fillRect(cx - bw / 2, cy - bh / 2, bw, bh);
+
+  // ── Solar panels ──────────────────────────────────────────────────
+  const pw = 14, ph = 8, gap = 2;
+  // left panel
+  ctx.fillRect(cx - bw / 2 - gap - pw, cy - ph / 2, pw, ph);
+  // right panel
+  ctx.fillRect(cx + bw / 2 + gap, cy - ph / 2, pw, ph);
+
+  // ── Panel cell dividers (darker lines) ───────────────────────────
+  ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+  ctx.lineWidth   = 1;
+  [-1, 1].forEach(side => {
+    const px = side < 0 ? cx - bw / 2 - gap - pw : cx + bw / 2 + gap;
+    [pw / 3, (pw * 2) / 3].forEach(off => {
+      ctx.beginPath();
+      ctx.moveTo(px + off, cy - ph / 2);
+      ctx.lineTo(px + off, cy + ph / 2);
+      ctx.stroke();
+    });
+  });
+
+  // ── Antenna mast ──────────────────────────────────────────────────
+  ctx.strokeStyle = hexColor;
+  ctx.lineWidth   = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - bh / 2);
+  ctx.lineTo(cx, cy - bh / 2 - 9);
+  ctx.stroke();
+
+  // ── Dish ──────────────────────────────────────────────────────────
+  ctx.fillStyle = hexColor;
+  ctx.beginPath();
+  ctx.arc(cx, cy - bh / 2 - 12, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+
+  const url = canvas.toDataURL();
+  _satIconCache.set(hexColor, url);
+  return url;
+}
+
+// ── Main isolation function (async so it can fetch missing TLEs) ─────────
+async function highlightConjunctionGroup(primarySat, conjunctions) {
+  clearPairHighlight();
+  pairHighlightActive = true;
+
+  // Freeze time so dots align with the static orbit rings
+  freezeClockForIsolation();
+
+  const NOW           = new Date(); // snapshot — same for all ring builds
+  const PRIMARY_COLOR = '#38bdf8'; // cyan for the primary satellite
+
+  // ── Resolve primary entity ──────────────────────────────────────────
+  const primaryEntry = satEntities.find(e =>
+    Number(e.sat.noradId) === Number(primarySat.noradId)
+  );
+
+  // ── Resolve partner entries — catalog lookup first, then fetch TLE ──
+  // For each conjunction we need either:
+  //   a) An entry already in satEntities (fast path), OR
+  //   b) A freshly fetched sat object with TLE fields (slow path, async)
+  // We normalise both paths into { sat, entity? } so ring-drawing code
+  // can use getSatrec(sat) uniformly.
+  const partnerSats = await Promise.all(conjunctions.map(async conj => {
+    const norad      = conj.noradId;
+    const nameTrimUC = (conj.name || '').toUpperCase().trim();
+
+    // Fast path: satellite already in catalog
+    const inCatalog = satEntities.find(e =>
+      (norad && Number(e.sat.noradId) === Number(norad)) ||
+      (nameTrimUC && e.sat.name.toUpperCase().trim() === nameTrimUC)
+    );
+    if (inCatalog) return { sat: inCatalog.sat, entity: inCatalog.entity };
+
+    // Slow path: fetch from backend
+    const fetched = await fetchPartnerTle(norad);
+    if (fetched) {
+      // Pre-parse into satrecCache so getSatrec() works immediately
+      if (fetched.tle1 && fetched.tle2 && !satrecCache.has(fetched.noradId)) {
+        try {
+          satrecCache.set(
+            fetched.noradId,
+            satellite.twoline2satrec(fetched.tle1, fetched.tle2)
+          );
+        } catch (_) {}
+      }
+      return { sat: fetched, entity: null };
+    }
+
+    // Not found anywhere — log and skip orbit ring
+    console.warn(`[IsolationView] Partner "${conj.name}" (NORAD ${norad}) — TLE unavailable.`);
+    return null;
+  }));
+
+  // ── Hide ALL catalog satellite entities ─────────────────────────────
+  satEntities.forEach(({ entity }) => {
+    entity.show = false;
+    if (entity.path)  entity.path.show  = false;
+    if (entity.label) entity.label.show = false;
+  });
+
+  // ── Primary satellite billboard icon (cyan) ───────────────────────
+  const satrec1 = getSatrec(primarySat);
+  if (satrec1) {
+    const primaryPos = sgp4Position(satrec1, NOW);
+    if (primaryPos) {
+      _pairOrbitEntities.push(viewer.entities.add({
+        id      : `conj-icon-primary-${primarySat.noradId}`,
+        name    : primarySat.name,
+        position: primaryPos,
+        billboard: {
+          image              : buildSatelliteIconUrl(PRIMARY_COLOR),
+          width              : 42,
+          height             : 42,
+          verticalOrigin     : Cesium.VerticalOrigin.CENTER,
+          horizontalOrigin   : Cesium.HorizontalOrigin.CENTER,
+          scaleByDistance    : new Cesium.NearFarScalar(1e6, 1.5, 1e8, 0.5),
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+        label: {
+          text           : primarySat.name,
+          font           : '11px Space Mono',
+          fillColor      : Cesium.Color.fromCssColorString(PRIMARY_COLOR),
+          outlineColor   : Cesium.Color.fromCssColorString('#04080f'),
+          outlineWidth   : 2,
+          style          : Cesium.LabelStyle.FILL_AND_OUTLINE,
+          pixelOffset    : new Cesium.Cartesian2(24, -16),
+          scaleByDistance: new Cesium.NearFarScalar(1e6, 1, 1e7, 0),
+          show           : true,
+        },
+      }));
+    }
+  }
+  if (satrec1) {
+    const pts = buildOrbitRingPositions(satrec1);
+    if (pts.length > 4) {
+      _pairOrbitEntities.push(viewer.entities.add({
+        polyline: {
+          positions : pts,
+          width     : 2.5,
+          arcType   : Cesium.ArcType.NONE,
+          material  : new Cesium.PolylineGlowMaterialProperty({
+            glowPower : 0.25,
+            color     : Cesium.Color.fromCssColorString(PRIMARY_COLOR).withAlpha(0.95),
+          }),
+        },
+      }));
+    }
+  }
+
+  // ── Loop over every conjunction partner ────────────────────────────
+  let missingTleCount = 0;
+  conjunctions.forEach((conj, idx) => {
+    const ps      = partnerSats[idx];   // { sat, entity? } or null
+    const riskLvl = conj.riskLevel || 'NOMINAL';
+    const rColor  = CONJ_PARTNER_COLORS[riskLvl] || '#f43f5e';
+    const dotCfg  = CONJ_DOT_SIZES[riskLvl]    || { size: 8, outlineW: 2 };
+    const glowPwr = CONJ_GLOW_POWER[riskLvl]   || 0.20;
+    const lineColor = CONJ_LINE_COLORS[riskLvl] || '#f43f5e';
+
+    if (!ps) { missingTleCount++; return; }
+
+    // ── Satellite-icon billboard for the partner ────────────────────
+    // We always create a fresh billboard entity (added to _pairOrbitEntities
+    // so it is auto-cleaned on clearPairHighlight), regardless of whether
+    // the partner was already in the catalog or freshly fetched.
+    const satrec2 = getSatrec(ps.sat);
+    if (satrec2) {
+      const pos2 = sgp4Position(satrec2, NOW);
+      if (pos2) {
+        _pairOrbitEntities.push(viewer.entities.add({
+          id      : `conj-icon-${ps.sat.noradId}-${idx}`,
+          name    : ps.sat.name,
+          position: pos2,
+          billboard: {
+            image              : buildSatelliteIconUrl(rColor),
+            width              : 36,
+            height             : 36,
+            verticalOrigin     : Cesium.VerticalOrigin.CENTER,
+            horizontalOrigin   : Cesium.HorizontalOrigin.CENTER,
+            scaleByDistance    : new Cesium.NearFarScalar(1e6, 1.4, 1e8, 0.5),
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+          label: {
+            text           : ps.sat.name,
+            font           : '10px Space Mono',
+            fillColor      : Cesium.Color.fromCssColorString(rColor),
+            outlineColor   : Cesium.Color.fromCssColorString('#04080f'),
+            outlineWidth   : 2,
+            style          : Cesium.LabelStyle.FILL_AND_OUTLINE,
+            pixelOffset    : new Cesium.Cartesian2(22, -14),
+            scaleByDistance: new Cesium.NearFarScalar(1e6, 1, 1e7, 0),
+            show           : true,
+          },
+        }));
+      }
+      const pts2 = buildOrbitRingPositions(satrec2);
+      if (pts2.length > 4) {
+        _pairOrbitEntities.push(viewer.entities.add({
+          polyline: {
+            positions : pts2,
+            width     : 2,
+            arcType   : Cesium.ArcType.NONE,
+            material  : new Cesium.PolylineGlowMaterialProperty({
+              glowPower : glowPwr,
+              color     : Cesium.Color.fromCssColorString(rColor).withAlpha(0.9),
+            }),
+          },
+        }));
+      }
+
+      // ── Draw static dashed conjunction line: primary → partner ──────
+      if (satrec1) {
+        const p1 = sgp4Position(satrec1, NOW);
+        const p2 = sgp4Position(satrec2, NOW);
+        if (p1 && p2) {
+          _pairOrbitEntities.push(viewer.entities.add({
+            polyline: {
+              positions : [p1, p2],
+              width     : 1.5,
+              arcType   : Cesium.ArcType.NONE,
+              material  : new Cesium.PolylineDashMaterialProperty({
+                color      : Cesium.Color.fromCssColorString(lineColor).withAlpha(0.8),
+                dashLength : 20,
+                dashPattern: 255,
+              }),
+            },
+          }));
+        }
+      }
+    } else {
+      missingTleCount++;
+    }
+  });
+
+  if (missingTleCount > 0) {
+    toast(`${missingTleCount} partner(s) have no TLE data — orbit rings omitted.`, 'info', 4000);
+  }
+
+  // ── Camera: intentionally NOT moved — keep global view ─────────────
+  // The user wants to see all orbits on the full globe without any flyTo.
+
+  // ── Banner: show primary + highest-risk partner summary ────────────
+  const topConj  = [...conjunctions].sort((a, b) => b.Pc - a.Pc)[0];
+  const topColor = CONJ_PARTNER_COLORS[topConj?.riskLevel] || '#f43f5e';
+  document.getElementById('pairDotA').style.background = topColor;
+  document.getElementById('pairDotA').style.boxShadow  = `0 0 8px ${topColor}`;
+  document.getElementById('pairNameA').textContent     = primarySat.name;
+  document.getElementById('pairNameB').textContent     =
+    conjunctions.length === 1
+      ? topConj.name
+      : `${topConj.name} +${conjunctions.length - 1} more`;
+  document.getElementById('pairNameB').style.color     = topColor;
+  const rb = document.getElementById('pairRiskBadge');
+  rb.textContent       = `${conjunctions.length} CONJUNCTIONS`;
+  rb.style.color       = topColor;
+  rb.style.borderColor = topColor;
+  rb.style.background  = topColor + '18';
+  document.getElementById('pairBanner').classList.add('visible');
+}
+
+// Keep the old single-pair function as an alias for backward compatibility
+function highlightConjunctionPair(primarySat, topConj) {
+  highlightConjunctionGroup(primarySat, [topConj]);
+}
+
+// Wire banner close button
+document.getElementById('pairBannerClose').addEventListener('click', () => {
+  clearPairHighlight();
+  restoreAllSatellites();
+  renderList(getFilteredSats());
+});
+
+// ═══════════════════════════════════════════════════════
+//  Maneuver computation (Hill/Clohessy-Wiltshire approximation)
+// ═══════════════════════════════════════════════════════
+function computeManeuvers(sat, conj) {
+  const GM      = 3.986004418e14;               // m³/s²
+  const R_EARTH = 6371000;                       // m
+  const r       = R_EARTH + sat.altitudeKm * 1000; // orbital radius, m
+  const v_orb   = Math.sqrt(GM / r);              // circular orbit speed, m/s
+  const T       = 2 * Math.PI * Math.sqrt((r * r * r) / GM); // period, s
+  const n       = 2 * Math.PI / T;               // mean motion, rad/s
+
+  const missM   = conj.missDistanceKm * 1000;    // current miss distance, m
+  const tTcaS   = conj.timeToTcaHours * 3600;    // seconds to TCA
+  const vRel    = conj.relVelocityKms * 1000;    // relative speed, m/s
+
+  // Target: 5× current miss distance, at least 5 km
+  const targetMissM  = Math.max(missM * 5, 5000);
+  const deltaMissM   = targetMissM - missM;
+  const targetMissKm = (targetMissM / 1000).toFixed(2);
+
+  // ── Option 1: Radial outward burn ────────────────────────────────────────
+  // CW equation: Δr_radial(t) ≈ (2ΔV_r / n) × (1 - cos(n·t))
+  // Execute at t_exec = min(75% of TCA time, T/4) before TCA for maximum effect
+  const tExecRadial = Math.min(tTcaS * 0.75, T / 4);
+  const sinFactor   = Math.max(Math.abs(Math.sin(n * tExecRadial)), 0.15);
+  const dvRadial    = (deltaMissM * n) / (2 * sinFactor);     // m/s
+  const tExecRadialH = (tExecRadial / 3600).toFixed(1);
+
+  // ── Option 2: Prograde phasing burn ──────────────────────────────────────
+  // CW drift: Δs_along ≈ 1.5 × ΔV_t × t_burn  ⇒  ΔV_t = Δmiss / (1.5 × t_burn)
+  const tBurnAlong = Math.max(tTcaS * 0.5, 900); // burn at half TCA time, min 15 min
+  const dvPrograde = deltaMissM / (1.5 * tBurnAlong);         // m/s
+  const tBurnAlongH = (tBurnAlong / 3600).toFixed(1);
+
+  // ── Option 3: Retrograde phasing burn ────────────────────────────────────
+  // Same magnitude as prograde but deceleration — satellite arrives later
+  // Slightly larger ΔV due to phasing geometry penalty
+  const dvRetrograde = dvPrograde * 1.08;                      // m/s
+
+  // Estimate new miss distances (using linear geometry approximation)
+  const newMissPrograde   = (targetMissM * 0.92 / 1000).toFixed(2);
+  const newMissRetrograde = (targetMissM * 0.87 / 1000).toFixed(2);
+
+  function riskClass(dv) {
+    if (dv < 1)  return 'low';
+    if (dv < 5)  return 'medium';
+    return 'high';
+  }
+  function riskLabel(dv) {
+    if (dv < 1)  return 'LOW ΔV';
+    if (dv < 5)  return 'MEDIUM ΔV';
+    return 'HIGH ΔV';
+  }
+
+  const nowMs = Date.now();
+  function execWindow(tBeforeTcaS) {
+    const execAt = new Date(nowMs + (tTcaS - tBeforeTcaS) * 1000);
+    return `Execute: ${execAt.toUTCString().slice(0,25)} UTC (T−${(tBeforeTcaS/3600).toFixed(1)}h)`;
+  }
+
+  return [
+    {
+      type:       '↑ RADIAL OUTWARD BURN',
+      riskClass:  riskClass(dvRadial),
+      riskLabel:  riskLabel(dvRadial),
+      dv:         dvRadial.toFixed(3),
+      newMissKm:  targetMissKm,
+      window:     execWindow(tExecRadial),
+      desc:       'Shifts perigee outward, increasing radial separation at TCA. Most fuel-efficient when executed at a quarter-period before close approach.',
+    },
+    {
+      type:       '→ PROGRADE PHASING BURN',
+      riskClass:  riskClass(dvPrograde),
+      riskLabel:  riskLabel(dvPrograde),
+      dv:         dvPrograde.toFixed(3),
+      newMissKm:  newMissPrograde,
+      window:     execWindow(tBurnAlong),
+      desc:       'Accelerates satellite to arrive at the TCA region before the threatening object passes through. Effective when executed well before TCA.',
+    },
+    {
+      type:       '← RETROGRADE PHASING BURN',
+      riskClass:  riskClass(dvRetrograde),
+      riskLabel:  riskLabel(dvRetrograde),
+      dv:         dvRetrograde.toFixed(3),
+      newMissKm:  newMissRetrograde,
+      window:     execWindow(tBurnAlong),
+      desc:       'Decelerates satellite so it arrives at the TCA region after the threatening object has passed. Preferred when execution time is limited.',
+    },
+  ];
+}
+
+// ═══════════════════════════════════════════════════════
+//  Maneuver modal
+// ═══════════════════════════════════════════════════════
+function showManeuverModal(sat, conj) {
+  const rColor = RISK_COLORS[conj.riskLevel] || '#34d399';
+  const pcPct  = (conj.Pc * 100).toFixed(4);
+
+  // Fill threat summary grid
+  document.getElementById('modalThreat').innerHTML = `
+    <div class="threat-cell">
+      <div class="threat-lbl">Threat Object</div>
+      <div class="threat-val">${conj.name}</div>
+    </div>
+    <div class="threat-cell">
+      <div class="threat-lbl">Miss Distance</div>
+      <div class="threat-val" style="color:${rColor}">${conj.missDistanceKm.toFixed(2)} km</div>
+    </div>
+    <div class="threat-cell">
+      <div class="threat-lbl">Collision Pc</div>
+      <div class="threat-val" style="color:${rColor}">${pcPct}%</div>
+    </div>
+    <div class="threat-cell">
+      <div class="threat-lbl">Relative Velocity</div>
+      <div class="threat-val">${conj.relVelocityKms.toFixed(2)} km/s</div>
+    </div>
+    <div class="threat-cell">
+      <div class="threat-lbl">Time to TCA</div>
+      <div class="threat-val">${conj.timeToTcaHours.toFixed(2)} h</div>
+    </div>
+    <div class="threat-cell">
+      <div class="threat-lbl">Risk Level</div>
+      <div class="threat-val" style="color:${rColor}">${conj.riskLevel}</div>
+    </div>`;
+
+  // Compute maneuver options
+  const options = computeManeuvers(sat, conj);
+  document.getElementById('modalOptions').innerHTML = options.map(opt => `
+    <div class="maneuver-option risk-${opt.riskClass}">
+      <div class="opt-head">
+        <div class="opt-type">${opt.type}</div>
+        <div class="opt-badge risk-${opt.riskClass}">${opt.riskLabel}</div>
+      </div>
+      <div class="opt-metrics">
+        <div>
+          <div class="opt-metric-lbl">ΔV Required</div>
+          <div class="opt-metric-val">${opt.dv} m/s</div>
+        </div>
+        <div>
+          <div class="opt-metric-lbl">New Miss Dist.</div>
+          <div class="opt-metric-val">${opt.newMissKm} km</div>
+        </div>
+        <div>
+          <div class="opt-metric-lbl">Improvement</div>
+          <div class="opt-metric-val">+${((parseFloat(opt.newMissKm) - conj.missDistanceKm)).toFixed(1)} km</div>
+        </div>
+      </div>
+      <div class="opt-desc">${opt.desc}</div>
+      <div class="opt-exec">${opt.window}</div>
+    </div>`).join('');
+
+  document.getElementById('maneuverOverlay').classList.add('visible');
+}
+
+function closeManeuverModal() {
+  document.getElementById('maneuverOverlay').classList.remove('visible');
+}
+
+document.getElementById('closeManeuver').addEventListener('click', closeManeuverModal);
+document.getElementById('maneuverOverlay').addEventListener('click', e => {
+  if (e.target === document.getElementById('maneuverOverlay')) closeManeuverModal();
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeManeuverModal(); });
+
+// ═══════════════════════════════════════════════════════
+//  Filtering & Search
+// ═══════════════════════════════════════════════════════
+function getFilteredSats() {
+  const q = document.getElementById('search').value.toLowerCase();
+  return satellites.filter(s =>
+    (currentFilter === 'ALL' || s.orbitType === currentFilter) &&
+    s.name.toLowerCase().includes(q)
+  );
+}
+
+document.getElementById('orbitFilter').addEventListener('click', e => {
+  const btn = e.target.closest('.filter-btn');
+  if (!btn) return;
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  currentFilter = btn.dataset.orbit;
+  renderList(getFilteredSats());
+
+  // Show/hide entities based on orbit type filter
+  if (!pairHighlightActive) {
+    satEntities.forEach(({ entity, sat }) => {
+      entity.show = currentFilter === 'ALL' || sat.orbitType === currentFilter;
+    });
+  }
+});
+
+document.getElementById('search').addEventListener('input', () => renderList(getFilteredSats()));
+document.getElementById('analyzeBtn').addEventListener('click', runAnalysis);
+
+// ── Reset View ───────────────────────────────────────────────────
+document.getElementById('resetViewBtn').addEventListener('click', () => {
+  // 1. Fly camera back to global overview
+  if (viewer) {
+    viewer.camera.flyTo({
+      destination: Cesium.Cartesian3.fromDegrees(0, 20, 22000000),
+      orientation: {
+        heading: Cesium.Math.toRadians(0),
+        pitch:   Cesium.Math.toRadians(-90),
+        roll:    0,
+      },
+      duration: 2,
+    });
+  }
+
+  // 2. Clear pair highlight mode (stops pulse, hides banner)
+  clearPairHighlight();
+
+  // 3. Deselect satellite — hide right panel, hide labels & trails
+  selectedSat = null;
+  satEntities.forEach(({ entity }) => {
+    if (entity.label) entity.label.show = false;
+    if (entity.path)  entity.path.show  = false;
+  });
+  const _panel = document.getElementById('rightPanel');
+  const _tab   = document.getElementById('panelCollapseTab');
+  _panel.classList.remove('visible', 'panel-collapsed');
+  _tab.classList.remove('panel-visible', 'panel-collapsed');
+
+  // 4. Restore normal globe appearance
+  restoreAllSatellites();
+
+  // 5. Refresh sidebar list to clear selection highlight
+  renderList(getFilteredSats());
+
+  toast('View reset to global overview', 'info', 2000);
+});
+
+
+
+// ═══════════════════════════════════════════════════════
+//  Orbital Parameters — collapsible toggle (grid only)
+// ═══════════════════════════════════════════════════════
+(function () {
+  const header  = document.getElementById('orbitParamsHeader');
+  const wrap    = document.getElementById('infoGridWrap');
+  const chevron = document.getElementById('orbitChevron');
+  let expanded  = true;
+
+  header.addEventListener('click', () => {
+    expanded = !expanded;
+    wrap.classList.toggle('collapsed', !expanded);
+    chevron.classList.toggle('collapsed', !expanded);
+    header.setAttribute('aria-expanded', String(expanded));
+  });
+})();
+
+// ═══════════════════════════════════════════════════════
+//  Whole-panel collapse tab
+// ═══════════════════════════════════════════════════════
+(function () {
+  const tab    = document.getElementById('panelCollapseTab');
+  const panel  = document.getElementById('rightPanel');
+  let collapsed = false;
+
+  tab.addEventListener('click', () => {
+    collapsed = !collapsed;
+    panel.classList.toggle('panel-collapsed', collapsed);
+    tab.classList.toggle('panel-collapsed', collapsed);
+    tab.title = collapsed
+      ? 'Expand analysis panel'
+      : 'Collapse panel for full globe view';
+  });
+})();
+
+// ═══════════════════════════════════════════════════════
+//  Clock
+// ═══════════════════════════════════════════════════════
+function updateClock() {
+  const t = new Date().toUTCString().slice(17, 25);
+  document.getElementById('hTime').textContent = t;
+  document.getElementById('bTime').textContent = `UTC ${new Date().toUTCString().slice(0, 16)}`;
+}
+
+// ═══════════════════════════════════════════════════════
+//  Loader helpers
+// ═══════════════════════════════════════════════════════
+function setLoaderMsg(msg) {
+  document.getElementById('loaderMsg').textContent = msg;
+}
+
+function hideLoader() {
+  const loader = document.getElementById('loader');
+  loader.style.opacity = '0';
+  setTimeout(() => loader.remove(), 500);
+}
+
+// ═══════════════════════════════════════════════════════
+//  Boot
+// ═══════════════════════════════════════════════════════
+async function boot() {
+  // Phase 1 — config and globe init are independent, run them together.
+  // initCesium no longer awaits terrain so it resolves in under 100ms.
+  setLoaderMsg('Initializing...');
+  
+  await loadConfig();
+  await initCesium();
+
+  // Globe is visible — hide the loader immediately so the user sees the
+  // globe and the sidebar right away, before the catalog has loaded.
+  updateClock();
+  setInterval(updateClock, 1000);
+  hideLoader();
+
+  // Phase 2 — status check and satellite load are independent of each other.
+  // Both are fire-and-forget; loadSatellites will show a toast when done.
+  checkStatus();
+  setInterval(checkStatus, 30000);
+  loadSatellites();   // renders satellites when ready, no blocking await
+}
+
+boot();
+</script>
+</body>
+</html>
